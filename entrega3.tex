@@ -1,0 +1,555 @@
+\documentclass[10pt,conference,a4paper]{IEEEtran}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[spanish,es-nodecimaldot]{babel}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{amsmath}
+\usepackage{url}
+\usepackage{microtype}
+\usepackage{balance}
+\usepackage{float}
+\usepackage{dblfloatfix}
+
+\graphicspath{{figuras_entrega3/}}
+\renewcommand{\arraystretch}{1.10}
+\setlength{\tabcolsep}{3.5pt}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+
+\title{Caída del rendimiento del café en Risaralda:\\
+diseño de un sistema de alerta temprana y monitoreo de precisión}
+
+\author{\IEEEauthorblockN{Tatiana Delgado y Marcela Sarasti}
+\IEEEauthorblockA{Maestría en Ingeniería Eléctrica, Universidad Tecnológica de Pereira\\
+Introducción a la Agricultura de Precisión -- Proyecto Final, Nota 3\\
+Docente: Michael Cifuentes}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Esta entrega convierte el análisis histórico del rendimiento cafetero de Risaralda en el diseño de un sistema de alerta temprana y priorización de monitoreo. La base contiene 266 registros municipio-año (14 municipios, 2007--2025) con rendimiento EVA, precipitación CHIRPS v3.0 restringida a la franja de 1200--2000~m y temperatura y humedad de ERA5-Land. La lluvia de floración (octubre del año anterior a marzo) se asoció negativamente con la anomalía de rendimiento ($r=-0{,}292$), también sin los ocho valores repetidos de 2012 ($r=-0{,}234$; $p<0{,}001$). El motor de riesgo se validó dejando cada año fuera de la calibración: la regla basada solo en floración detectó 59\% de los episodios, y al añadir la condición de año previo frío la sensibilidad subió a 87\% con precisión de 33\%, frente a una prevalencia de 18\%. La arquitectura integra fuentes abiertas, SIG, Sentinel-2, un nodo IoT de microclima, LoRaWAN, ChirpStack, MQTT, PostgreSQL/PostGIS y una aplicación de inspección georreferenciada. Un prototipo de software emitió el boletín de la cosecha 2026 con datos reales y reconstruyó la alerta de 2012. La salida no ordena intervenciones: prioriza zonas y orienta la verificación en campo.
+\end{abstract}
+
+\begin{IEEEkeywords}
+agricultura de precisión, café, alerta temprana, IoT, LoRaWAN, SIG, CHIRPS, validación cruzada.
+\end{IEEEkeywords}
+
+% ============================================================
+\section{Introducción}
+La caída del rendimiento del café en Risaralda tiene una componente temporal marcada: algunos años concentran reducciones simultáneas en varios municipios, mientras que las diferencias medias entre municipios explican una fracción menor de la variabilidad. En la entrega anterior se definió un episodio de bajo rendimiento como
+\begin{equation}
+\text{Episodio si }Y_{m,t}\leq 0{,}8\,\bar{Y}_m ,
+\label{eq:episodio}
+\end{equation}
+donde $Y_{m,t}$ es el rendimiento del municipio $m$ en el año $t$ y $\bar{Y}_m$ su promedio 2007--2025. Con esta definición se identificaron 47 episodios en 266 registros.
+
+La precipitación de floración resultó ser la señal climática más útil para anticipar esos episodios, pero una señal regional no indica qué lote intervenir ni cuál es la causa agronómica. Esta entrega responde la pregunta de diseño: \emph{¿cómo convertir la información climática y espacial disponible en una alerta verificable, una priorización de zonas y una acción sitio-específica?} Se propone un \textbf{Sistema de Alerta Temprana y Priorización de Monitoreo para café en Risaralda} que clasifica el riesgo, localiza zonas prioritarias y orienta una inspección georreferenciada; la decisión agronómica final permanece en manos del productor o extensionista.
+
+% ============================================================
+\section{Evidencia de partida y criterios de diseño}
+\label{sec:evidencia}
+
+La base integra 14 municipios durante 19 años (2007--2025). El rendimiento proviene de EVA/Agronet~\cite{eva}; la precipitación, de CHIRPS v3.0~\cite{chirps,funk}; la temperatura y la humedad, de ERA5-Land~\cite{era5land,munoz}. El cultivo corresponde a café arábigo (\emph{Coffea arabica} L.) y el rendimiento se expresa en toneladas de café pergamino seco por hectárea cosechada, que es la forma en que la EVA reporta la producción de café~\cite{upra_risaralda}.
+
+La ventana de floración va de octubre del año $t-1$ a marzo del año $t$ y la de llenado, de mayo a septiembre del año $t$, de acuerdo con la fenología de la cosecha principal en la zona cafetera central~\cite{arcila,ramirez_flor}.
+
+\subsection{Máscara de franja cafetera}
+Para no promediar lluvia de zonas no cafeteras, la precipitación municipal se restringió a la franja de 1200--2000~m obtenida del Copernicus DEM GLO-30~\cite{copdem}. Cada píxel CHIRPS de $0{,}05^\circ$ se ponderó por el área del municipio que cae en la franja dentro de ese píxel (Fig.~\ref{fig:mascara}). La fracción del área municipal en la franja varía entre 97,6\% (Dosquebradas) y 2,4\% (La Virginia); en este último caso la estimación descansa en muy pocas celdas y debe leerse con cautela.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\columnwidth]{mascara_dem.png}
+\caption{(a) Franja de 1200--2000~m (Copernicus DEM GLO-30) sobre la rejilla CHIRPS. (b) Porcentaje del área municipal dentro de la franja, usado como peso fraccional.}
+\label{fig:mascara}
+\end{figure}
+
+\subsection{Robustez de la señal}
+La anomalía de precipitación de floración, $\Delta P^{flor}_{m,t}=P^{flor}_{m,t}-\overline{P}^{flor}_{m}$, se comprobó así:
+\begin{itemize}
+    \item \textbf{Máscara:} la correlación con la anomalía de rendimiento pasó de $r=-0{,}294$ (municipio completo) a $r=-0{,}292$ ($p=1{,}2\times10^{-6}$; Spearman $\rho=-0{,}298$).
+    \item \textbf{Valores repetidos de 2012:} sin los ocho registros de 0,75~t/ha, $r=-0{,}234$ ($p=1{,}5\times10^{-4}$) y la frecuencia de episodios en el tercil lluvioso fue 25,9\% frente a 4,5\% en el seco ($\chi^2=15{,}2$). Los resultados se mantienen sin esos valores, aunque la señal se atenúa.
+    \item \textbf{Umbral de episodio:} entre 10\% y 30\% de caída, los episodios siguieron siendo más frecuentes con floraciones lluviosas.
+\end{itemize}
+
+\subsection{Colinealidad entre lluvia, temperatura y humedad}
+\label{sec:colin}
+Las anomalías de floración ($\Delta P$), de temperatura media del año previo ($\Delta T_{t-1}$) y de humedad relativa del año previo ($\Delta HR_{t-1}$) no son independientes: $r(\Delta P,\Delta T_{t-1})=-0{,}34$, $r(\Delta P,\Delta HR_{t-1})=0{,}44$ y $r(\Delta T_{t-1},\Delta HR_{t-1})=-0{,}72$. Los años fríos tienden a ser húmedos y a preceder floraciones lluviosas, como ocurrió con La Niña 2010--2011~\cite{hoyos,poveda}. Los VIF (1,25; 2,07 y 2,28) no indican multicolinealidad severa, pero los coeficientes de un modelo conjunto no deben leerse como efectos aislados.
+
+Las correlaciones parciales separan lo que aporta cada variable (Tabla~\ref{tab:parcial}). La floración conserva asociación negativa al controlar la temperatura ($r_p=-0{,}20$; $p=0{,}001$) y la temperatura previa conserva asociación positiva al controlar la floración ($r_p=0{,}34$; $p<0{,}001$). La humedad no añade información una vez incluidas las otras dos ($r_p=0{,}05$; $p=0{,}41$), por lo que se descarta como entrada del motor. Floración y temperatura previa explican conjuntamente 20,4\% de la varianza de la anomalía de rendimiento, frente a 9,9\% de la floración sola.
+
+\begin{table}[H]
+\centering
+\caption{Correlaciones parciales con la anomalía de rendimiento (2008--2025, $n=252$).}
+\label{tab:parcial}
+\scriptsize
+\begin{tabular}{lcc}
+\toprule
+\textbf{Variable} & \textbf{Controlando} & \textbf{$r_p$ ($p$)} \\
+\midrule
+$\Delta P^{flor}$ & $\Delta T_{t-1}$ & $-0{,}20$ (0,001) \\
+$\Delta T_{t-1}$ & $\Delta P^{flor}$ & $0{,}34$ ($<0{,}001$) \\
+$\Delta P^{flor}$ & $\Delta T_{t-1}$, $\Delta HR_{t-1}$ & $-0{,}21$ (0,001) \\
+$\Delta T_{t-1}$ & $\Delta P^{flor}$, $\Delta HR_{t-1}$ & $0{,}29$ ($<0{,}001$) \\
+$\Delta HR_{t-1}$ & $\Delta P^{flor}$, $\Delta T_{t-1}$ & $0{,}05$ (0,41) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+La descomposición aditiva asignó 39,89\% de la variabilidad del rendimiento al efecto común del año, 7,22\% a las diferencias entre municipios y 52,88\% al \emph{residuo}. Con una sola observación por municipio-año, ese residuo no puede separarse en una interacción municipio$\times$año; contiene manejo, sanidad, estructura del cafetal y error de medición. Por eso la señal regional debe complementarse con información local.
+
+El diseño adopta tres principios: la señal climática funciona como \textbf{alerta}, no como causa única; la salida debe ser \textbf{interpretable}; y toda alerta conduce a una \textbf{verificación en campo} antes de intervenir.
+
+% ============================================================
+\section{Requerimientos de la solución}
+
+Los requerimientos se derivan del problema y de la evidencia de la Sección~\ref{sec:evidencia} (Tabla~\ref{tab:req}).
+
+\begin{table*}[!t]
+\centering
+\caption{Requerimientos principales de la solución tecnológica.}
+\label{tab:req}
+\scriptsize
+\begin{tabular}{L{3.0cm} L{13.0cm}}
+\toprule
+\textbf{Categoría} & \textbf{Requerimientos} \\
+\midrule
+Funcionales &
+Calcular precipitación de floración en la franja; estimar anomalías de lluvia y de temperatura del año previo; clasificar riesgo; emitir boletines; localizar zonas prioritarias; registrar inspecciones georreferenciadas; visualizar series, mapas y estado de nodos. \\
+Datos &
+CHIRPS, ERA5-Land, EVA, Copernicus DEM, límites municipales, Sentinel-2, mediciones locales (temperatura, HR, lluvia, mojado foliar) y registros de campo (roya, broca, fenología, vigor). \\
+Espaciales y temporales &
+Franja 1200--2000~m; píxel de priorización de $0{,}05^\circ$; ventana oct.($t-1$)--mar.($t$); actualización mensual del motor; adquisición local cada 15~min. \\
+Comunicación &
+Mensajes de 11~bytes; cobertura rural en ladera; tolerancia a latencias de minutos; backhaul del gateway por Ethernet, Wi-Fi o LTE. \\
+Computacionales &
+Almacenamiento histórico y espacial; cálculo reproducible de ventanas, anomalías y niveles; recalibración anual de umbrales; integración con SIG. \\
+Operación &
+Interfaz interpretable; explicación de cada alerta; almacenamiento local ante pérdida de enlace; inspección antes de intervenir; mantenimiento de sensores y alimentación. \\
+Restricciones &
+Rendimiento anual y municipal; franja altitudinal aproximada; resolución kilométrica de los productos climáticos; ausencia de series sanitarias; relieve montañoso; conectividad y energía variables. \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+% ============================================================
+\section{Arquitectura tecnológica}
+
+La arquitectura se organiza en seis bloques: fuentes regionales, procesamiento espacial y temporal, motor de riesgo, plataforma de datos, monitoreo local y decisión agronómica (Fig.~\ref{fig:arquitectura}).
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.85\textwidth]{arquitectura_general_entrega3.pdf}
+\caption{Arquitectura general del sistema de alerta temprana. Los datos regionales generan una clasificación de riesgo; el monitoreo local y la inspección georreferenciada aportan evidencia antes de la decisión agronómica.}
+\label{fig:arquitectura}
+\end{figure*}
+
+\subsection{Fuentes regionales}
+CHIRPS aporta precipitación; ERA5-Land, temperatura y humedad; EVA, rendimiento histórico; Copernicus DEM, altitud y franja; Sentinel-2, vigor mediante índices de vegetación con bandas de hasta 10~m~\cite{sentinel2}. El SIG conserva límites, coordenadas, lotes, nodos y zonas prioritarias.
+
+\subsection{Procesamiento y almacenamiento}
+El procesamiento aplica la máscara, calcula las ventanas y anomalías y ejecuta el motor. Resultados, mediciones de nodos e inspecciones se almacenan en PostgreSQL/PostGIS, de modo que series y geometrías comparten una misma estructura de consulta. La visualización se hace en Grafana o en una interfaz SIG.
+
+% ============================================================
+\section{Selección tecnológica e integración}
+
+La Tabla~\ref{tab:tec} resume las tecnologías y la necesidad que resuelve cada una. La selección busca una arquitectura suficiente e interoperable, no el mayor número de dispositivos.
+
+\begin{table*}[!t]
+\centering
+\caption{Tecnologías propuestas y justificación técnica.}
+\label{tab:tec}
+\scriptsize
+\begin{tabular}{L{3.2cm} L{3.2cm} L{9.8cm}}
+\toprule
+\textbf{Necesidad} & \textbf{Tecnología} & \textbf{Justificación} \\
+\midrule
+Procesamiento local & ESP32-C3 & CPU RISC-V hasta 160~MHz, I$^2$C, SPI, UART y ADC; adquiere sensores, gestiona energía y usa Wi-Fi/BLE para configuración~\cite{esp32c3}. \\
+Temperatura y HR & SHT40 & Sensor digital I$^2$C de bajo consumo, precisión típica de $\pm1{,}8$\%RH; requiere abrigo ventilado~\cite{sht40}. \\
+Precipitación local & Pluviómetro de balancín & Salida por pulsos (reed), 0,2~mm por vuelco como resolución de referencia; exige nivelación, limpieza y verificación de calibración. \\
+Mojado foliar & PHYTOS 31 & Sensor analógico con alimentación conmutable; variable local asociada a condiciones favorables para enfermedades~\cite{phytos31}. \\
+Radio del nodo & SX1262 & Transceptor LoRa sub-GHz de bajo consumo, SPI, hasta +22~dBm~\cite{sx1262}. \\
+Gateway & RAK7267 & Gateway LoRaWAN exterior de 8 canales, IP67, con opciones de backhaul~\cite{rak7267}. \\
+Red LPWAN & LoRaWAN AU915-928 & Banda 915--928~MHz habilitada en Colombia para uso libre bajo condiciones regulatorias~\cite{ane_iot,lora_params}. \\
+Servidor e integración & ChirpStack + MQTT + Node-RED & ChirpStack gestiona dispositivos y publica eventos por MQTT; Node-RED enruta hacia almacenamiento, reglas y visualización~\cite{chirp_mqtt}. \\
+Inspección de campo & QField o KoboToolbox & Formularios con GNSS del teléfono, fotos y trabajo sin conexión; sincronizan con PostGIS al recuperar señal~\cite{qfield,kobo}. \\
+Datos espaciales & PostgreSQL + PostGIS & Series temporales junto con geometrías de nodos, lotes, municipios, píxeles y zonas prioritarias. \\
+Visualización & Grafana / SIG & Series, estado de dispositivos, mapas de riesgo, boletines e inspecciones. \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+% ============================================================
+\section{Nodo IoT, posicionamiento y energía}
+
+Cada nodo se georreferencia durante el montaje con el GNSS de un teléfono o receptor y se asocia a un lote en PostGIS; al ser fijo, no requiere GNSS permanente (Fig.~\ref{fig:nodo}).
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.80\textwidth]{arquitectura_nodo_iot_entrega3.pdf}
+\caption{Arquitectura propuesta del nodo IoT de microclima y su enlace hacia la plataforma.}
+\label{fig:nodo}
+\end{figure*}
+
+El ESP32-C3 lee el SHT40 por I$^2$C, los pulsos del pluviómetro por GPIO y la señal analógica del PHYTOS~31, y transmite por el SX1262. Con una medición cada 15~min, 3~s de microcontrolador activo, hasta 2~s de transmisión y 0,2~mA en reposo, el consumo es 13,08~mAh/día (17,00~mAh/día con 30\% de margen; 0,056~Wh/día a 3,3~V). El mínimo teórico para siete días de autonomía es 149~mAh, pero se propone una batería LiFePO$_4$ de unos 2~Ah y un panel de 3~W para cubrir sombra del cafetal, pérdidas, retransmisiones y envejecimiento. Estos valores son de diseño y deben medirse en campo.
+
+% ============================================================
+\section{Comunicaciones y ancho de banda}
+
+\subsection{Enlace}
+El sistema no controla actuadores en tiempo real, por lo que tolera latencias de minutos. Se propone LoRaWAN para el acceso rural y un gateway exterior con backhaul por Ethernet, Wi-Fi o LTE, lo que evita un módem celular por nodo. El alcance depende del relieve, la vegetación y la altura de la antena, y debe establecerse con un estudio de cobertura. La confiabilidad se apoya en almacenamiento local en el nodo, reintentos limitados, registro de batería y última comunicación, y verificación de cobertura antes del despliegue.
+
+El flujo es: Nodo $\rightarrow$ Gateway LoRaWAN $\rightarrow$ ChirpStack $\rightarrow$ MQTT/Node-RED $\rightarrow$ PostgreSQL/PostGIS.
+
+\subsection{Cuantificación del ancho de banda}
+La carga útil de cada mensaje ocupa 11~bytes: temperatura y HR (2+2), pulsos de lluvia del intervalo (2), mojado foliar (2), tensión de batería (2) y estado (1). Con 13~bytes de encabezado LoRaWAN, la trama física es de 24~bytes. La Tabla~\ref{tab:bw} resume el tráfico. A SF10/125~kHz, la configuración más robusta que respeta el límite de 400~ms de permanencia en AU915~\cite{lora_params}, cada mensaje ocupa 371~ms de aire; con 96 mensajes diarios, cada nodo transmite 35,6~s/día (0,04\% del tiempo). Incluso con 100 nodos repartidos en los 8 canales del gateway, la carga por canal es de 0,5\% del tiempo y la probabilidad de colisión es despreciable. El cuello de botella no es la radio sino la cobertura en ladera.
+
+\begin{table}[H]
+\centering
+\caption{Tráfico estimado por nodo (medición cada 15~min).}
+\label{tab:bw}
+\scriptsize
+\begin{tabular}{lr}
+\toprule
+\textbf{Concepto} & \textbf{Valor} \\
+\midrule
+Carga útil por mensaje & 11 B \\
+Trama LoRaWAN (con encabezado) & 24 B \\
+Mensajes por día & 96 \\
+Datos de aplicación por día & 1056 B \\
+Tráfico radio por día & 2304 B \\
+Tiempo en aire por mensaje (SF10) & 371 ms \\
+Tiempo en aire por día & 35,6 s \\
+Backhaul, 100 nodos ($\sim$1 kB/evento) & $\sim$9,6 MB/día \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Las fuentes satelitales no viajan por la red de campo: el servidor descarga cada mes el recorte de CHIRPS para Risaralda ($26\times22$ píxeles, unos 2~kB útiles) y las escenas Sentinel-2 de las zonas priorizadas.
+
+% ============================================================
+\section{Analítica y motor de riesgo}
+
+\subsection{Entradas y reglas}
+Las entradas son la anomalía de floración en la franja, $\Delta P^{flor}_{m,t}$, y la anomalía de temperatura media del año previo, $\Delta T_{m,t-1}$. Los niveles por floración se definen con los terciles históricos (2007--2025):
+\begin{equation}
+R_{m,t}=
+\begin{cases}
+\text{Bajo}, & \Delta P^{flor}_{m,t}\leq -74{,}99\text{ mm},\\
+\text{Medio}, & -74{,}99<\Delta P^{flor}_{m,t}\leq101{,}77\text{ mm},\\
+\text{Alto}, & \Delta P^{flor}_{m,t}>101{,}77\text{ mm}.
+\end{cases}
+\label{eq:riesgo}
+\end{equation}
+Se comparan dos reglas de alerta:
+\begin{itemize}
+\item \textbf{R1:} alerta si $R_{m,t}=$ Alto.
+\item \textbf{R2:} alerta si $R_{m,t}=$ Alto \emph{o} $\Delta T_{m,t-1}<-0{,}16\,^\circ$C (tercil inferior).
+\end{itemize}
+R2 incorpora la temperatura previa porque es la variable con mayor asociación parcial (Sección~\ref{sec:colin}) y porque los episodios de 2008, 2013 y parte de los de 2022 siguieron a años fríos sin una floración extrema que los anunciara. Una explicación plausible es que el año frío reduce el crecimiento vegetativo sobre el que se forman los nudos productivos de la cosecha siguiente~\cite{damatta,ramirez_flor}, aunque esta relación no puede probarse con datos municipales.
+
+No se usa aprendizaje supervisado: con 19 años y municipios que comparten forzantes, un modelo complejo aparentaría una capacidad predictiva mayor que la evidencia disponible. Las reglas son auditables y se recalibran cada año.
+
+\subsection{Comportamiento histórico}
+Con los cortes de la Ec.~\eqref{eq:riesgo}, los niveles Bajo, Medio y Alto reunieron 89, 88 y 89 registros, con 4, 14 y 29 episodios (4,49\%, 15,91\% y 32,58\%); $\chi^2=24{,}42$, $p=5{,}0\times10^{-6}$; $RR_{alto/bajo}=7{,}25$ (IC95\%: 2,66--19,77) (Fig.~\ref{fig:motor}). Como los cortes se calcularon con los mismos datos, estas cifras son descriptivas y no validan el clasificador.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\columnwidth]{motor_riesgo_entrega3.pdf}
+\caption{Frecuencia histórica de episodios por nivel de riesgo. Barras de error: IC95\% de Wilson.}
+\label{fig:motor}
+\end{figure}
+
+\subsection{Validación dejando un año fuera}
+Para evaluar el motor sin usar la información del año evaluado se aplicó validación cruzada por bloques anuales~\cite{roberts}: para cada año $t$ se recalcularon las medias municipales, los terciles de floración y el umbral de temperatura con los demás años, y se clasificaron los 14 municipios de $t$. Se usaron 2008--2025 (252 registros, 46 episodios), porque 2007 carece de temperatura previa. Los intervalos son de Wilson~\cite{wilson}.
+
+\begin{table}[H]
+\centering
+\caption{Desempeño de las reglas con validación dejando un año fuera (2008--2025).}
+\label{tab:loyo}
+\scriptsize
+\begin{tabular}{lcc}
+\toprule
+\textbf{Métrica} & \textbf{R1 (floración)} & \textbf{R2 (+ año frío)} \\
+\midrule
+Alertas emitidas & 85 & 120 \\
+Episodios detectados & 27 de 46 & 40 de 46 \\
+Precisión & 0,32 (0,23--0,42) & 0,33 (0,26--0,42) \\
+Sensibilidad & 0,59 (0,44--0,72) & 0,87 (0,74--0,94) \\
+Especificidad & 0,72 (0,65--0,78) & 0,61 (0,54--0,68) \\
+Episodios sin alerta & 11,4\% & 4,5\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+R2 detecta 13 episodios más que R1 con la misma precisión; el costo es emitir 35 alertas adicionales (Tabla~\ref{tab:loyo}, Fig.~\ref{fig:loyo}). Con una prevalencia de 18,3\%, una alerta R2 multiplica por 1,8 la probabilidad de episodio, y un municipio sin alerta tiene solo 4,5\% de riesgo. Como el sistema orienta inspecciones y no aplicaciones, se prioriza la sensibilidad. La temperatura tiene una tendencia de calentamiento de 0,04~$^\circ$C/año en el periodo; al retirarla, R2 mantiene sensibilidad de 0,78 (0,64--0,88) y precisión de 0,31, de modo que la señal no es solo un efecto de la tendencia.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\columnwidth]{validacion_loyo.png}
+\caption{Episodios observados y detectados por año con validación dejando un año fuera.}
+\label{fig:loyo}
+\end{figure}
+
+\subsection{Posibles errores del motor}
+\textbf{Falsos positivos.} En 2025 la floración fue la quinta más lluviosa de la serie en promedio departamental (+145~mm) y R2 alertó a 11 municipios, pero solo hubo un episodio. La lluvia de floración aumenta el riesgo, no lo determina: renovación, manejo, sanidad y precio pueden compensarla. Para un extensionista, una falsa alarma cuesta una visita de inspección; por eso la alerta activa verificación y no una intervención.
+
+\textbf{Falsos negativos.} R1 no detectó 6 de los 7 episodios de 2013 ni 4 de los 6 de 2014; R2 recuperó los de 2013 por el año frío previo. Ninguna regla detectó los episodios de 2017 y 2024, que no tuvieron una señal climática clara y pueden responder a factores no climáticos o de reporte.
+
+\textbf{Errores de datos.} Los ocho valores idénticos de 2012 sugieren imputación administrativa; CHIRPS puede subestimar lluvia orográfica; y la franja altitudinal no es un mapa de cafetales. La recalibración anual y la comparación con la lluvia medida por los nodos permiten detectar estos sesgos.
+
+% ============================================================
+\section{Operación del sistema}
+
+\subsection{Calendario operativo}
+CHIRPS v3.0 publica el producto mensual final unas dos semanas después del cierre de cada mes (octubre de 2026 se publicó el 13 de noviembre) y ERA5-Land tiene una latencia cercana a cinco días~\cite{chirps,era5land}. El motor se ejecuta cada mes según la Tabla~\ref{tab:calendario}.
+
+\begin{table}[H]
+\centering
+\caption{Calendario operativo para la cosecha del año $t$.}
+\label{tab:calendario}
+\scriptsize
+\begin{tabular}{L{1.7cm} L{6.1cm}}
+\toprule
+\textbf{Fecha} & \textbf{Acción} \\
+\midrule
+Mediados nov.\ ($t-1$) & Estado provisional con octubre (1 de 6 meses). \\
+Mediados dic.\ & Actualización con noviembre. \\
+Ene.\ ($t$) & Se completa $\Delta T_{t-1}$: alerta preliminar R2 y primeras inspecciones P1. \\
+Feb.--mar.\ & Actualizaciones mensuales. \\
+Mediados abr.\ & Boletín definitivo con marzo; zonas prioritarias y campaña de inspección. \\
+May.--sep.\ & Inspecciones, nodos y Sentinel-2 en zonas priorizadas durante el llenado. \\
+Oct.--dic.\ & Cosecha principal. \\
+Publicación EVA ($t+1$) & Verificación del boletín y recalibración de umbrales. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+El boletín definitivo llega cinco a seis meses antes de la cosecha principal, tiempo suficiente para organizar inspecciones durante el llenado del grano.
+
+\subsection{Regla de zonas prioritarias}
+La prioridad se asigna en dos niveles:
+\begin{enumerate}
+\item \textbf{Municipio.} P1 si se cumplen las dos condiciones de R2 (floración Alta y año previo frío); P2 si se cumple una; P3 si ninguna (seguimiento rutinario).
+\item \textbf{Zona dentro del municipio.} En municipios P1 y P2 se marcan los píxeles CHIRPS de $0{,}05^\circ$ ($\approx$5,5~km) que tienen al menos 25\% de su área en la franja y anomalía de floración por encima de 101,77~mm. Las zonas se ordenan por anomalía multiplicada por área en franja. Dentro de ellas, la anomalía de NDVI de Sentinel-2 frente al mismo mes de años anteriores selecciona los lotes que se inspeccionan primero.
+\end{enumerate}
+
+\subsection{Inspección georreferenciada}
+La inspección se registra en QField~\cite{qfield} o KoboToolbox~\cite{kobo} con un formulario que captura coordenadas GNSS del teléfono, lote, fecha, incidencia de roya (porcentaje de hojas con lesiones), infestación de broca (porcentaje de frutos perforados), estado fenológico, vigor y fotografía. Ambas aplicaciones funcionan sin conexión y sincronizan con PostGIS al recuperar señal, de modo que la observación queda vinculada al píxel, la alerta y el nodo más cercano. Estos registros son la base para validar el sistema en lotes reales.
+
+\subsection{Acción sitio-específica}
+La alerta reduce el área de búsqueda del extensionista; no activa fertilización, fungicidas, insecticidas ni riego (Tabla~\ref{tab:accion}).
+
+\begin{table*}[!t]
+\centering
+\caption{Acción propuesta según la prioridad.}
+\label{tab:accion}
+\scriptsize
+\begin{tabular}{L{1.5cm} L{3.0cm} L{3.9cm} L{4.4cm} L{3.4cm}}
+\toprule
+\textbf{Prioridad} & \textbf{Condición} & \textbf{Acción del sistema} & \textbf{Acción en campo} & \textbf{Decisión posterior} \\
+\midrule
+P3 & Sin alerta (4,5\% de episodios en validación) & Actualización mensual y monitoreo normal. & Inspección rutinaria. & Manejo habitual si no aparecen anomalías locales. \\
+P2 & Una condición de R2 & Aviso preventivo; zonas en franja con anomalía alta. & Inspección de roya, broca, fenología y vigor en zonas marcadas. & Evaluar si la evidencia local justifica intervención. \\
+P1 & Floración Alta y año previo frío & Alerta; zonas ordenadas y lotes con NDVI anómalo. & Inspección prioritaria y contraste con lluvia local, HR y mojado foliar. & El productor o extensionista define la acción según lo observado. \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+% ============================================================
+\section{Demostración del prototipo de alerta}
+
+El motor se implementó en Python y se ejecutó con datos reales de CHIRPS v3.0 descargados en noviembre de 2026, tras el reprocesamiento que el CHC aplicó a los meses desde octubre de 2025. La Fig.~\ref{fig:prototipo} muestra tres casos.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.82\textwidth]{prototipo_alerta.png}
+\caption{Salidas del prototipo. (a) Reconstrucción de 2012 con la información disponible en enero de 2012. (b) Prioridad municipal para la cosecha 2026. (c) Zonas prioritarias por píxel en la franja (rayado: anomalía en el tercil alto). (d) Estado parcial de la cosecha 2027 con octubre de 2026.}
+\label{fig:prototipo}
+\end{figure*}
+
+\textbf{Reconstrucción de 2012.} Con solo el dato de octubre de 2011, la anomalía acumulada ya superaba el umbral en 13 de 14 municipios; en noviembre la alerta cubría los 14. Diez de ellos tuvieron episodio, es decir, la alerta habría llegado cinco meses antes del cierre de la ventana (Fig.~\ref{fig:seguimiento}).
+
+\textbf{Cosecha 2026 (pronóstico).} La floración de octubre de 2025 a marzo de 2026 terminó con +104~mm en promedio departamental. R2 alerta a 8 municipios, que suman 18\,148~ha (63\% del área cosechada en 2025); La Celia y Santuario son P1 (Tabla~\ref{tab:boletin}). En la franja, 30 de 82 píxeles quedan marcados como zonas prioritarias, concentrados en el sur del departamento. Las EVA de 2026 aún no se publican, así que este boletín queda registrado como pronóstico para verificarlo cuando estén disponibles. El caso de 2025, con una señal similar y un solo episodio, recuerda que la precisión esperada es cercana a un tercio.
+
+\begin{table}[H]
+\centering
+\caption{Boletín de la cosecha 2026: municipios en alerta.}
+\label{tab:boletin}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lrrcr}
+\toprule
+\textbf{Municipio} & \textbf{$\Delta P^{flor}$} & \textbf{$\Delta T_{t-1}$} & \textbf{Prior.} & \textbf{Área} \\
+ & \textbf{(mm)} & \textbf{($^\circ$C)} & & \textbf{(ha)} \\
+\midrule
+La Celia & 197,9 & $-0{,}19$ & P1 & 2387 \\
+Santuario & 115,6 & $-0{,}19$ & P1 & 3723 \\
+Sta.\ Rosa de Cabal & 251,9 & 0,09 & P2 & 3268 \\
+Dosquebradas & 207,6 & 0,45 & P2 & 703 \\
+Balboa & 184,2 & 0,00 & P2 & 1268 \\
+Pereira & 174,1 & 0,33 & P2 & 1946 \\
+Marsella & 131,2 & 0,38 & P2 & 1974 \\
+Apía & 13,6 & $-0{,}23$ & P2 & 2880 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Cosecha 2027 (estado parcial, simulado).} Con octubre de 2026 como único mes disponible, la anomalía acumulada es de $-12$~mm en promedio y ningún municipio se acerca al umbral. Este estado supone que los cinco meses restantes serán iguales a su climatología municipal; es una proyección, no una observación, y se actualizará al publicarse noviembre de 2026.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\columnwidth]{seguimiento_acumulado.png}
+\caption{Anomalía acumulada de floración (promedio departamental) mes a mes. La línea discontinua marca el umbral del tercil alto.}
+\label{fig:seguimiento}
+\end{figure}
+
+% ============================================================
+\section{Evaluación conceptual de la solución}
+
+\subsection{Viabilidad técnica y económica}
+La solución combina fuentes abiertas, componentes comerciales y protocolos estándar. CHIRPS, ERA5-Land, Copernicus DEM y Sentinel-2 no tienen costo de licencia; el motor corre en un computador convencional (la ejecución completa toma menos de un minuto). Los costos se concentran en nodos, gateway, alimentación, instalación y mantenimiento (Tabla~\ref{tab:costos}); son órdenes de magnitud y no cotizaciones.
+
+\begin{table*}[!t]
+\centering
+\caption{Estimación de costos del prototipo conceptual.}
+\label{tab:costos}
+\scriptsize
+\begin{tabular}{L{4.0cm} L{2.3cm} L{9.0cm}}
+\toprule
+\textbf{Componente} & \textbf{Costo ref. (USD)} & \textbf{Función dentro del sistema} \\
+\midrule
+ESP32-C3 DevKit & 8 & Adquisición, procesamiento local y gestión energética. \\
+SHT40 & 5--15 & Temperatura y humedad relativa del microclima. \\
+PHYTOS 31 & 173 & Duración del mojado foliar. \\
+Pluviómetro de balancín & 30--70 & Precipitación local por pulsos. \\
+Módulo LoRa SX1262 & 10--25 & Comunicación nodo--gateway. \\
+Sistema de alimentación & 30--60 & Panel de 3~W, batería LiFePO$_4$, controlador y regulación. \\
+Caja, antena, conectores e instalación & 20--40 & Protección e instalación básica. \\
+\midrule
+\textbf{Nodo de campo estimado} & \textbf{276--391} & Nodo completo. \\
+\midrule
+Gateway LoRaWAN RAK7267 & 254 & Concentración de nodos y salida a Internet. \\
+\midrule
+\textbf{Piloto: 1 nodo + 1 gateway} & \textbf{530--645} & Implementación piloto mínima. \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+El gateway se comparte entre nodos, de modo que el costo incremental de la red es el de cada nodo nuevo. El PHYTOS~31 es el componente más costoso y podría sustituirse por una alternativa más barata validada frente a un sensor de referencia.
+
+\subsection{Escalabilidad, mantenibilidad e interoperabilidad}
+Nuevos nodos, lotes y municipios se añaden a la misma red, base espacial y plataforma; la Tabla~\ref{tab:bw} muestra que la radio no limita a escala de un centenar de nodos por gateway. La interoperabilidad se apoya en I$^2$C, SPI, GPIO, LoRaWAN, MQTT y PostgreSQL/PostGIS. El mantenimiento incluye limpieza del pluviómetro, revisión del abrigo, verificación de sensores, batería, panel, antena y sellos; el sistema registra fallas de comunicación y batería.
+
+\subsection{Robustez y limitaciones}
+La robustez proviene de combinar tres escalas: datos regionales, medición local y observación humana. Si un nodo falla, la alerta regional continúa; si los productos satelitales no capturan el microclima, el nodo y la inspección aportan contexto. Las limitaciones son: rendimiento municipal y anual; franja altitudinal aproximada; resolución kilométrica de CHIRPS y ERA5-Land; asociaciones que no prueban causalidad; dependencia entre municipios de un mismo año, que hace que la validación por años sea más exigente que una por filas pero no equivalente a una validación prospectiva; y ausencia de mediciones reales del nodo y la red.
+
+% ============================================================
+\section{Plan de validación del prototipo}
+
+\begin{enumerate}
+    \item Verificar el boletín 2026 cuando se publiquen las EVA 2026 y registrar cada año el boletín antes de conocer el rendimiento.
+    \item Instalar nodos en lotes de referencia dentro de zonas P1 y P2, y medir consumo, autonomía y cobertura LoRaWAN (RSSI/SNR).
+    \item Comparar la lluvia de los nodos con CHIRPS y el microclima con ERA5-Land.
+    \item Registrar inspecciones georreferenciadas y comparar la incidencia de roya y broca entre zonas priorizadas y no priorizadas.
+    \item Recalibrar umbrales solo con evidencia independiente suficiente.
+\end{enumerate}
+
+El piloto tendrá éxito si las alertas concentran los problemas observados en campo en las zonas priorizadas con anticipación suficiente y una tasa de falsas alarmas aceptable para el servicio de extensión.
+
+% ============================================================
+\section{Conclusiones}
+
+La anomalía de precipitación durante la floración, calculada sobre la franja cafetera, es una señal de alerta consistente: se mantiene con la máscara altitudinal y sin los valores repetidos de 2012. Su relación con la temperatura y la humedad del año previo es real, pero las correlaciones parciales muestran que floración y temperatura previa aportan información distinta y que la humedad no añade capacidad explicativa.
+
+La validación dejando un año fuera muestra que la regla de floración detecta algo más de la mitad de los episodios con una precisión cercana a un tercio, y que añadir la condición de año previo frío eleva la detección a 87\% sin perder precisión. Esa combinación, con alertas que activan inspección y no intervención, define el motor del sistema.
+
+La arquitectura une fuentes abiertas, un nodo IoT de microclima, LoRaWAN y una plataforma con PostGIS e inspección georreferenciada. La radio no es una limitación: cada nodo transmite 2,3~kB y 36~s de aire al día. El prototipo de software ya emite un boletín con datos reales para la cosecha 2026, que queda registrado como pronóstico verificable. El siguiente paso es un piloto en lotes reales que mida la cobertura, el consumo y la utilidad de las alertas para orientar el trabajo de campo.
+
+% ============================================================
+\section*{Código y reproducibilidad}
+El código está en \url{https://github.com/marcelasarasti/AlertaTempranaCaf-Risaralda} y se ejecuta en Google Colab. Contiene los scripts de máscara DEM (\texttt{01\_mascara\_dem.py}), validación del motor (\texttt{02\_validacion\_motor.py}), prototipo operativo (\texttt{03\_alerta\_operativa.py}) y figuras (\texttt{04\_figuras.py}), junto con los recortes de CHIRPS y DEM usados. Todos los números de esta entrega se regeneran ejecutando los cuatro scripts en orden.
+
+\balance
+\begin{thebibliography}{00}
+
+\bibitem{eva}
+Ministerio de Agricultura y Desarrollo Rural, ``Evaluaciones Agropecuarias Municipales (EVA),'' AgroNET. [En línea]. Disponible: \url{https://agronet.gov.co/plataformas/evaluaciones-agropecuarias-municipales-eva}
+
+\bibitem{chirps}
+Climate Hazards Center, University of California Santa Barbara, ``CHIRPS v3: Rainfall Estimates from Rain Gauge and Satellite Observations.'' [En línea]. Disponible: \url{https://www.chc.ucsb.edu/data/chirps3}
+
+\bibitem{funk}
+C. Funk \emph{et al.}, ``The climate hazards infrared precipitation with stations---a new environmental record for monitoring extremes,'' \emph{Scientific Data}, vol. 2, art. 150066, 2015.
+
+\bibitem{era5land}
+Copernicus Climate Change Service, ``ERA5-Land monthly averaged data from 1950 to present,'' Climate Data Store, DOI: 10.24381/cds.68d2bb30.
+
+\bibitem{munoz}
+J. Muñoz-Sabater \emph{et al.}, ``ERA5-Land: a state-of-the-art global reanalysis dataset for land applications,'' \emph{Earth System Science Data}, vol. 13, pp. 4349--4383, 2021.
+
+\bibitem{arcila}
+J. Arcila Pulgarín, F. Farfán Valencia, A. M. Moreno Berrocal, L. F. Salazar Gutiérrez y E. Hincapié Gómez, \emph{Sistemas de producción de café en Colombia}. Chinchiná, Colombia: Cenicafé, 2007.
+
+\bibitem{ramirez_flor}
+V. H. Ramírez \emph{et al.}, ``Floración del café en Colombia y su relación con la disponibilidad hídrica, térmica y de brillo solar,'' \emph{Cenicafé}, vol. 61, no. 2, pp. 132--158, 2010.
+
+\bibitem{damatta}
+F. M. DaMatta, C. P. Ronchi, M. Maestri y R. S. Barros, ``Ecophysiology of coffee growth and production,'' \emph{Brazilian Journal of Plant Physiology}, vol. 19, no. 4, pp. 485--510, 2007.
+
+\bibitem{hoyos}
+N. Hoyos, J. Escobar, J. C. Restrepo, A. M. Arango y J. C. Ortiz, ``Impact of the 2010--2011 La Niña phenomenon in Colombia, South America: the human toll of an extreme weather event,'' \emph{Applied Geography}, vol. 39, pp. 16--25, 2013.
+
+\bibitem{poveda}
+G. Poveda, A. Jaramillo, M. M. Gil, N. Quiceno y R. I. Mantilla, ``Seasonality in ENSO-related precipitation, river discharges, soil moisture, and vegetation index in Colombia,'' \emph{Water Resources Research}, vol. 37, no. 8, pp. 2169--2178, 2001.
+
+\bibitem{roberts}
+D. R. Roberts \emph{et al.}, ``Cross-validation strategies for data with temporal, spatial, hierarchical, or phylogenetic structure,'' \emph{Ecography}, vol. 40, no. 8, pp. 913--929, 2017.
+
+\bibitem{wilson}
+E. B. Wilson, ``Probable inference, the law of succession, and statistical inference,'' \emph{Journal of the American Statistical Association}, vol. 22, no. 158, pp. 209--212, 1927.
+
+\bibitem{upra_risaralda}
+Unidad de Planificación Rural Agropecuaria (UPRA), ``Resultados departamentales. Evaluaciones Agropecuarias Municipales -- Risaralda 2025,'' 2026. [En línea]. Disponible: \url{https://upra.gov.co/sites/default/files/2026-11/28_Risaralda_20261009.pdf}
+
+\bibitem{copdem}
+Copernicus Data Space Ecosystem, ``Copernicus DEM -- Global and European Digital Elevation Model.'' [En línea]. Disponible: \url{https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM}
+
+\bibitem{sentinel2}
+Copernicus Data Space Ecosystem, ``Sentinel-2.'' [En línea]. Disponible: \url{https://dataspace.copernicus.eu/data-collections/copernicus-sentinel-missions/sentinel-2}
+
+\bibitem{esp32c3}
+Espressif Systems, ``ESP32-C3 Series Datasheet,'' v2.5. [En línea]. Disponible: \url{https://documentation.espressif.com/esp32-c3_datasheet_en.html}
+
+\bibitem{sht40}
+Sensirion, ``Datasheet SHT4x: Digital humidity and temperature sensor.'' [En línea]. Disponible: \url{https://sensirion.com/media/documents/33FD6951/662A593A/HT_DS_Datasheet_SHT4x.pdf}
+
+\bibitem{phytos31}
+METER Group, ``PHYTOS 31 Leaf Wetness Sensor -- Specifications.'' [En línea]. Disponible: \url{https://repag.metergroup.com/_media/phytos_31.pdf}
+
+\bibitem{sx1262}
+Semtech, ``SX126x Long Range, Low Power Sub-GHz RF Transceivers.'' [En línea]. Disponible: \url{https://www.semtech.com/products/wireless-rf/lora-connect/sx1262}
+
+\bibitem{rak7267}
+RAKwireless, ``RAK7267 WisGate Soho Pro -- Product documentation.'' [En línea]. Disponible: \url{https://docs.rakwireless.com/product-categories/wisgate/rak7267/}
+
+\bibitem{ane_iot}
+Agencia Nacional del Espectro, ``Mecanismos para el acceso al espectro radioeléctrico para IoT.'' [En línea]. Disponible: \url{https://portalespectro.ane.gov.co/Portal/mecanismos-acceso-iot.aspx}
+
+\bibitem{lora_params}
+LoRa Alliance, ``RP002-1.0.5 LoRaWAN Regional Parameters,'' 2025. [En línea]. Disponible: \url{https://resources.lora-alliance.org/technical-specifications/rp002-1-0-5-lorawan-regional-parameters}
+
+\bibitem{chirp_mqtt}
+ChirpStack, ``MQTT integration.'' [En línea]. Disponible: \url{https://www.chirpstack.io/docs/chirpstack/integrations/mqtt.html}
+
+\bibitem{qfield}
+OPENGIS.ch, ``QField: the mobile field data collection app for QGIS.'' [En línea]. Disponible: \url{https://qfield.org}
+
+\bibitem{kobo}
+KoboToolbox, ``KoboToolbox: data collection tools for challenging environments.'' [En línea]. Disponible: \url{https://www.kobotoolbox.org}
+
+\end{thebibliography}
+
+\end{document}
